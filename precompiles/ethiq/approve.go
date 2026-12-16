@@ -525,7 +525,7 @@ func (p Precompile) EmitAllowanceChangeEvent(ctx sdk.Context, stateDB vm.StateDB
 				newValues[i] = mintAuthz.SpendLimit.Amount.BigInt()
 			}
 		} else {
-			newValues[i] = abi.MaxUint256
+			newValues[i] = big.NewInt(0)
 		}
 	}
 

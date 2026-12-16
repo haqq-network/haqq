@@ -9,6 +9,7 @@ import (
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 
+	"github.com/haqq-network/haqq/precompiles/authorization"
 	cmn "github.com/haqq-network/haqq/precompiles/common"
 	"github.com/haqq-network/haqq/precompiles/ethiq"
 	"github.com/haqq-network/haqq/precompiles/testutil"
@@ -783,4 +784,95 @@ func (s *PrecompileTestSuite) TestDecreaseAllowance() {
 			_ = contract
 		})
 	}
+}
+
+// TestDecreaseAllowanceEmitsUpdatedAllowance checks that AllowanceChange reports the
+// post-decrease limit — and specifically emits 0 rather than MaxUint256 when a
+// finite grant is reduced to zero and deleted.
+func (s *PrecompileTestSuite) TestDecreaseAllowanceEmitsUpdatedAllowance() {
+	method := s.precompile.Methods[authorization.DecreaseAllowanceMethod]
+
+	testCases := []struct {
+		name           string
+		initialLimit   *math.Int
+		decreaseAmount *big.Int
+		expectedValue  *big.Int
+		expectDeleted  bool
+	}{
+		{
+			name:           "partial decrease emits remaining limit",
+			initialLimit:   ptrInt(math.NewInt(3e18)),
+			decreaseAmount: big.NewInt(1e18),
+			expectedValue:  big.NewInt(2e18),
+			expectDeleted:  false,
+		},
+		{
+			name:           "decrease to zero deletes grant and emits zero",
+			initialLimit:   ptrInt(math.NewInt(2e18)),
+			decreaseAmount: big.NewInt(2e18),
+			expectedValue:  big.NewInt(0),
+			expectDeleted:  true,
+		},
+		{
+			name:           "unlimited grant remains MaxUint256",
+			initialLimit:   nil,
+			decreaseAmount: big.NewInt(1e18),
+			expectedValue:  abi.MaxUint256,
+			expectDeleted:  false,
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			s.SetupTest()
+			ctx := s.network.GetContext()
+			stDB := s.network.GetStateDB()
+
+			granter := s.keyring.GetKey(0)
+			grantee := s.keyring.GetKey(1)
+
+			var spendLimit *sdk.Coin
+			if tc.initialLimit != nil {
+				coin := sdk.NewCoin(utils.BaseDenom, *tc.initialLimit)
+				spendLimit = &coin
+			}
+			expiration := time.Now().Add(time.Hour).UTC()
+			err := s.network.App.AuthzKeeper.SaveGrant(
+				ctx,
+				grantee.AccAddr,
+				granter.AccAddr,
+				&ethiqtypes.MintHaqqAuthorization{SpendLimit: spendLimit},
+				&expiration,
+			)
+			s.Require().NoError(err)
+
+			_, err = s.precompile.DecreaseAllowance(ctx, granter.Addr, stDB, &method, []any{
+				grantee.Addr,
+				tc.decreaseAmount,
+				[]string{ethiq.MintHaqqMsgURL},
+			})
+			s.Require().NoError(err)
+
+			grant, _ := s.network.App.AuthzKeeper.GetAuthorization(ctx, grantee.AccAddr, granter.AccAddr, ethiq.MintHaqqMsgURL)
+			if tc.expectDeleted {
+				s.Require().Nil(grant)
+			} else {
+				s.Require().NotNil(grant)
+			}
+
+			logs := stDB.Logs()
+			s.Require().Len(logs, 1)
+			var changeEvent authorization.EventAllowanceChange
+			err = cmn.UnpackLog(s.precompile.ABI, &changeEvent, authorization.EventTypeAllowanceChange, *logs[0])
+			s.Require().NoError(err)
+			s.Require().Equal([]string{ethiq.MintHaqqMsgURL}, changeEvent.Methods)
+			s.Require().Len(changeEvent.Values, 1)
+			s.Require().Zero(changeEvent.Values[0].Cmp(tc.expectedValue),
+				"expected AllowanceChange value %s, got %s", tc.expectedValue, changeEvent.Values[0])
+		})
+	}
+}
+
+func ptrInt(v math.Int) *math.Int {
+	return &v
 }

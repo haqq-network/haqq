@@ -8,6 +8,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/haqq-network/haqq/precompiles/authorization"
+	cmn "github.com/haqq-network/haqq/precompiles/common"
 	"github.com/haqq-network/haqq/precompiles/ucdao"
 	"github.com/haqq-network/haqq/utils"
 	ucdaotypes "github.com/haqq-network/haqq/x/ucdao/types"
@@ -149,4 +150,104 @@ func (s *PrecompileTestSuite) TestConvertToHaqqMsgIsValidated() {
 	msg, _, _, err := ucdao.NewConvertToHaqqMsg([]interface{}{sender, receiver, big.NewInt(1e18)})
 	s.Require().NoError(err)
 	s.Require().Equal(ucdaotypes.TypeMsgConvertToHaqq, msg.Type())
+}
+
+// TestDecreaseAllowanceToZeroDeletesGrant pins the invariant that reducing a ucDAO
+// spend limit to zero deletes the authz grant rather than persisting an invalid
+// zero-amount SpendLimit that fails ValidateBasic.
+func (s *PrecompileTestSuite) TestDecreaseAllowanceToZeroDeletesGrant() {
+	for _, msgURL := range []string{ucdao.ConvertToHaqqMsgURL, ucdao.TransferOwnershipWithAmountMsgURL} {
+		s.Run(msgURL, func() {
+			s.SetupTest()
+			ctx := s.network.GetContext()
+			stDB := s.network.GetStateDB()
+
+			granter := s.keyring.GetKey(0)
+			grantee := s.keyring.GetKey(1)
+
+			approveMethod := s.precompile.Methods[authorization.ApproveMethod]
+			_, err := s.precompile.Approve(ctx, granter.Addr, stDB, &approveMethod, []interface{}{
+				grantee.Addr, big.NewInt(1e18), []string{msgURL},
+			})
+			s.Require().NoError(err)
+
+			decreaseMethod := s.precompile.Methods[authorization.DecreaseAllowanceMethod]
+			_, err = s.precompile.DecreaseAllowance(ctx, granter.Addr, stDB, &decreaseMethod, []interface{}{
+				grantee.Addr, big.NewInt(1e18), []string{msgURL},
+			})
+			s.Require().NoError(err)
+
+			grant, _ := s.network.App.AuthzKeeper.GetAuthorization(
+				ctx, grantee.AccAddr, granter.AccAddr, msgURL,
+			)
+			s.Require().Nil(grant, "decreasing spend limit to zero must delete the grant")
+
+			allowanceMethod := s.precompile.Methods[authorization.AllowanceMethod]
+			bz, err := s.precompile.Allowance(ctx, &allowanceMethod, nil, []interface{}{
+				grantee.Addr, granter.Addr, msgURL,
+			})
+			s.Require().NoError(err)
+			out, err := allowanceMethod.Outputs.Unpack(bz)
+			s.Require().NoError(err)
+			s.Require().Zero(out[0].(*big.Int).Sign())
+
+			logs := stDB.Logs()
+			s.Require().Len(logs, 2)
+			var changeEvent authorization.EventAllowanceChange
+			err = cmn.UnpackLog(s.precompile.ABI, &changeEvent, authorization.EventTypeAllowanceChange, *logs[1])
+			s.Require().NoError(err)
+			s.Require().Equal([]string{msgURL}, changeEvent.Methods)
+			s.Require().Len(changeEvent.Values, 1)
+			s.Require().Zero(changeEvent.Values[0].Sign(), "AllowanceChange event must report 0 after grant deletion")
+
+			_, err = s.precompile.DecreaseAllowance(ctx, granter.Addr, stDB, &decreaseMethod, []interface{}{
+				grantee.Addr, big.NewInt(1), []string{msgURL},
+			})
+			s.Require().Error(err)
+			s.Require().ErrorContains(err, "does not exist or is expired")
+		})
+	}
+
+	s.Run("mixed partial and exhausted across multiple typeURLs", func() {
+		s.SetupTest()
+		ctx := s.network.GetContext()
+		stDB := s.network.GetStateDB()
+
+		granter := s.keyring.GetKey(0)
+		grantee := s.keyring.GetKey(1)
+
+		approveMethod := s.precompile.Methods[authorization.ApproveMethod]
+		_, err := s.precompile.Approve(ctx, granter.Addr, stDB, &approveMethod, []interface{}{
+			grantee.Addr, big.NewInt(2e18), []string{ucdao.ConvertToHaqqMsgURL},
+		})
+		s.Require().NoError(err)
+		_, err = s.precompile.Approve(ctx, granter.Addr, stDB, &approveMethod, []interface{}{
+			grantee.Addr, big.NewInt(1e18), []string{ucdao.TransferOwnershipWithAmountMsgURL},
+		})
+		s.Require().NoError(err)
+
+		decreaseMethod := s.precompile.Methods[authorization.DecreaseAllowanceMethod]
+		urls := []string{ucdao.ConvertToHaqqMsgURL, ucdao.TransferOwnershipWithAmountMsgURL}
+		_, err = s.precompile.DecreaseAllowance(ctx, granter.Addr, stDB, &decreaseMethod, []interface{}{
+			grantee.Addr, big.NewInt(1e18), urls,
+		})
+		s.Require().NoError(err)
+
+		convGrant, _ := s.network.App.AuthzKeeper.GetAuthorization(ctx, grantee.AccAddr, granter.AccAddr, ucdao.ConvertToHaqqMsgURL)
+		s.Require().NotNil(convGrant)
+		s.Require().Equal(big.NewInt(1e18), convGrant.(*ucdaotypes.ConvertToHaqqAuthorization).SpendLimit.Amount.BigInt())
+
+		xferGrant, _ := s.network.App.AuthzKeeper.GetAuthorization(ctx, grantee.AccAddr, granter.AccAddr, ucdao.TransferOwnershipWithAmountMsgURL)
+		s.Require().Nil(xferGrant)
+
+		logs := stDB.Logs()
+		s.Require().Len(logs, 3)
+		var changeEvent authorization.EventAllowanceChange
+		err = cmn.UnpackLog(s.precompile.ABI, &changeEvent, authorization.EventTypeAllowanceChange, *logs[2])
+		s.Require().NoError(err)
+		s.Require().Equal(urls, changeEvent.Methods)
+		s.Require().Len(changeEvent.Values, 2)
+		s.Require().Zero(changeEvent.Values[0].Cmp(big.NewInt(1e18)))
+		s.Require().Zero(changeEvent.Values[1].Sign())
+	})
 }

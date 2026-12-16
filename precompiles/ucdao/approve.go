@@ -330,52 +330,39 @@ func (p Precompile) decreaseAllowance(
 		return err
 	}
 
+	var spendLimit *sdk.Coin
 	switch existingAuthz.MsgTypeURL() {
 	case ConvertToHaqqMsgURL:
 		convAuthz, ok := existingAuthz.(*ucdaotypes.ConvertToHaqqAuthorization)
 		if !ok {
 			return errorsmod.Wrapf(authz.ErrUnknownAuthorizationType, "expected: *ucdaotypes.ConvertToHaqqAuthorization, received: %T", existingAuthz)
 		}
-
-		if convAuthz.SpendLimit == nil {
-			p.Logger(ctx).Debug("decreaseAllowance called with no limit (convAuthz.SpendLimit == nil): no-op")
-			return nil
-		}
-
-		// If the authorization limit is less than the substation amount, return error
-		if convAuthz.SpendLimit.Amount.LT(coin.Amount) {
-			return fmt.Errorf(ErrDecreaseAmountTooBig, coin.Amount, convAuthz.SpendLimit.Amount)
-		}
-
-		// If amount is less than or equal to the Authorization amount, subtract the amount from the limit
-		if coin.Amount.LTE(convAuthz.SpendLimit.Amount) {
-			convAuthz.SpendLimit.Amount = convAuthz.SpendLimit.Amount.Sub(coin.Amount)
-		}
-
-		return p.AuthzKeeper.SaveGrant(ctx, grantee.Bytes(), granter.Bytes(), convAuthz, expiration)
+		spendLimit = convAuthz.SpendLimit
 	case TransferOwnershipWithAmountMsgURL:
 		transferAuthz, ok := existingAuthz.(*ucdaotypes.TransferOwnershipAuthorization)
 		if !ok {
 			return errorsmod.Wrapf(authz.ErrUnknownAuthorizationType, "expected: *ucdaotypes.TransferOwnershipAuthorization, received: %T", existingAuthz)
 		}
-
-		if transferAuthz.SpendLimit == nil {
-			p.Logger(ctx).Debug("decreaseAllowance called with no limit (transferAuthz.SpendLimit == nil): no-op")
-			return nil
-		}
-
-		// If the authorization limit is less than the substation amount, return error
-		if transferAuthz.SpendLimit.Amount.LT(coin.Amount) {
-			return fmt.Errorf(ErrDecreaseAmountTooBig, coin.Amount, transferAuthz.SpendLimit.Amount)
-		}
-
-		// If amount is less than or equal to the Authorization amount, subtract the amount from the limit
-		if coin.Amount.LTE(transferAuthz.SpendLimit.Amount) {
-			transferAuthz.SpendLimit.Amount = transferAuthz.SpendLimit.Amount.Sub(coin.Amount)
-		}
-
-		return p.AuthzKeeper.SaveGrant(ctx, grantee.Bytes(), granter.Bytes(), transferAuthz, expiration)
+		spendLimit = transferAuthz.SpendLimit
 	default:
 		return errorsmod.Wrapf(authz.ErrUnknownAuthorizationType, "expected: *ucdaotypes.ConvertToHaqqAuthorization or *ucdaotypes.TransferOwnershipAuthorization, received: %T", existingAuthz)
 	}
+
+	// If the authorization has no limit, no operation is performed.
+	if spendLimit == nil {
+		p.Logger(ctx).Debug("decreaseAllowance called with no limit (SpendLimit == nil): no-op")
+		return nil
+	}
+
+	// If the authorization limit is less than the subtraction amount, return error.
+	if spendLimit.Amount.LT(coin.Amount) {
+		return fmt.Errorf(ErrDecreaseAmountTooBig, coin.Amount, spendLimit.Amount)
+	}
+
+	spendLimit.Amount = spendLimit.Amount.Sub(coin.Amount)
+	if !spendLimit.Amount.IsPositive() {
+		return p.AuthzKeeper.DeleteGrant(ctx, grantee.Bytes(), granter.Bytes(), existingAuthz.MsgTypeURL())
+	}
+
+	return p.AuthzKeeper.SaveGrant(ctx, grantee.Bytes(), granter.Bytes(), existingAuthz, expiration)
 }
